@@ -73,25 +73,30 @@ echo "SHA: $GITHUB_SHA"
 Run both Snyk dependency scanning and code analysis. Save results to files for processing:
 
 ```bash
-# Run dependency vulnerability scan
-snyk test --severity-threshold=high --json > /tmp/snyk-test-results.json 2>&1 || true
-
-# Run static code analysis
-snyk code test --severity-threshold=high --json > /tmp/snyk-code-results.json 2>&1 || true
-
-# Check exit codes
-echo "Snyk test exit: $?"
+if snyk test --severity-threshold=high --json > /tmp/snyk-test-results.json 2>&1; then
+  test_status=0
+else
+  test_status=$?
+fi
+if snyk code test --severity-threshold=high --json > /tmp/snyk-code-results.json 2>&1; then
+  code_status=0
+else
+  code_status=$?
+fi
+printf 'Snyk dependency scan exit: %s\nSnyk code scan exit: %s\n' "$test_status" "$code_status"
 ```
 
-Note: Snyk commands may exit with non-zero codes when vulnerabilities are found — this is expected behavior, not a command failure. The `|| true` ensures we capture results regardless of exit code.
+Nonzero exits can indicate findings, an unavailable scan, or a project that cannot be scanned. Inspect each exit status and its output separately. Do not describe a failed, unauthenticated, malformed, or unrun scan as a clean result.
 
 ### Step 3: Parse and Analyze Results
 
-Read and analyze both result files to determine:
+Read and analyze both result files and their exit statuses to determine:
 1. Whether any **high** or **critical** severity vulnerabilities were found
 2. The total count of vulnerabilities by severity
 3. For each vulnerability: the package/file affected, severity, description, and available fix (if any)
 4. Whether there are **fixable** vulnerabilities (where a fix is available)
+
+Distinguish a scan with valid results and no findings from a scan that could not run or could not be interpreted. If either scan is unavailable, say which one and why; never use the "Security Scan Passed" template for an incomplete scan. A dependency scan with no supported manifest is "nothing to scan," not proof that code analysis passed.
 
 ```bash
 cat /tmp/snyk-test-results.json
