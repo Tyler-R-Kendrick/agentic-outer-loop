@@ -19,6 +19,8 @@ jobs:
   snyk-security:
     name: Snyk Security Scan
     runs-on: ubuntu-latest
+    outputs:
+      findings: ${{ steps.snyk-status.outputs.findings }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -34,9 +36,13 @@ jobs:
       - name: Run Snyk to check for vulnerabilities
         id: snyk-test
         run: |
-          if ! snyk test --severity-threshold=high --json-file-output=snyk-results.json; then
-            echo "SNYK_FAILED=true" >> $GITHUB_OUTPUT
+          rm -f "$RUNNER_TEMP/snyk-results.json"
+          if snyk test --severity-threshold=high --json-file-output="$RUNNER_TEMP/snyk-results.json"; then
+            status=0
+          else
+            status=$?
           fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         continue-on-error: true
@@ -44,9 +50,13 @@ jobs:
       - name: Run Snyk code analysis
         id: snyk-code
         run: |
-          if ! snyk code test --severity-threshold=high --json-file-output=snyk-code-results.json; then
-            echo "SNYK_CODE_FAILED=true" >> $GITHUB_OUTPUT
+          rm -f "$RUNNER_TEMP/snyk-code-results.json"
+          if snyk code test --severity-threshold=high --json-file-output="$RUNNER_TEMP/snyk-code-results.json"; then
+            status=0
+          else
+            status=$?
           fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         continue-on-error: true
@@ -57,30 +67,54 @@ jobs:
         with:
           name: snyk-results
           path: |
-            snyk-results.json
-            snyk-code-results.json
+            ${{ runner.temp }}/snyk-results.json
+            ${{ runner.temp }}/snyk-code-results.json
           if-no-files-found: ignore
 
       - name: Determine overall Snyk status
         id: snyk-status
+        env:
+          TEST_STATUS: ${{ steps.snyk-test.outputs.status }}
+          CODE_STATUS: ${{ steps.snyk-code.outputs.status }}
         run: |
-          if [ "${{ steps.snyk-test.outputs.SNYK_FAILED }}" = "true" ] || [ "${{ steps.snyk-code.outputs.SNYK_CODE_FAILED }}" = "true" ]; then
-            echo "failed=true" >> $GITHUB_OUTPUT
-          else
-            echo "failed=false" >> $GITHUB_OUTPUT
-          fi
+          findings=false
+          unavailable=false
+          for scan in test code; do
+            if [ "$scan" = test ]; then
+              status="$TEST_STATUS"
+              file="$RUNNER_TEMP/snyk-results.json"
+            else
+              status="$CODE_STATUS"
+              file="$RUNNER_TEMP/snyk-code-results.json"
+            fi
+            if [ "$scan" = code ] && [ "$status" = 0 ] && [ ! -e "$file" ]; then
+              continue
+            elif { [ "$status" = 0 ] || [ "$status" = 1 ]; } &&
+              node -e 'const result = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); if (!result || typeof result !== "object") process.exit(1)' "$file" 2>/dev/null; then
+              if [ "$status" = 1 ]; then findings=true; fi
+            else
+              echo "::error::Snyk $scan scan did not complete with readable JSON (exit: ${status:-missing})."
+              unavailable=true
+            fi
+          done
+          echo "findings=$findings" >> "$GITHUB_OUTPUT"
+          echo "unavailable=$unavailable" >> "$GITHUB_OUTPUT"
 
-      - name: Fail on vulnerabilities
-        if: steps.snyk-status.outputs.failed == 'true'
+      - name: Fail on findings or unavailable scans
+        if: steps.snyk-status.outputs.findings == 'true' || steps.snyk-status.outputs.unavailable == 'true'
+        env:
+          FINDINGS: ${{ steps.snyk-status.outputs.findings }}
         run: |
-          echo "::error::Snyk found high or critical severity vulnerabilities. Please review and fix before merging."
+          if [ "$FINDINGS" = true ]; then
+            echo "::error::Snyk reported high or critical severity vulnerabilities."
+          fi
           exit 1
 
   create-issue-on-failure:
     name: Create Issue on Snyk Failure
     runs-on: ubuntu-latest
     needs: snyk-security
-    if: failure() && github.event_name == 'push'
+    if: failure() && github.event_name == 'push' && needs.snyk-security.outputs.findings == 'true'
     steps:
       - name: Create GitHub issue for Snyk vulnerabilities
         id: create-issue
